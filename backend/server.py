@@ -14,27 +14,57 @@ import bcrypt
 import jwt
 import random
 import string
-from emergentintegrations.payments.stripe.checkout import StripeCheckout, CheckoutSessionResponse, CheckoutStatusResponse, CheckoutSessionRequest
 import resend
+
+# La bibliotheque Stripe "emergentintegrations" vient d'un index prive : si elle
+# n'est pas installable (hors plateforme Emergent), le reste de l'API doit
+# quand meme demarrer. Seuls les endpoints de paiement seront indisponibles.
+try:
+    from emergentintegrations.payments.stripe.checkout import StripeCheckout, CheckoutSessionResponse, CheckoutStatusResponse, CheckoutSessionRequest
+    STRIPE_AVAILABLE = True
+except ImportError:
+    StripeCheckout = CheckoutSessionResponse = CheckoutStatusResponse = CheckoutSessionRequest = None
+    STRIPE_AVAILABLE = False
 
 ROOT_DIR = Path(__file__).parent
 load_dotenv(ROOT_DIR / '.env')
+
+
+def require_env(name: str) -> str:
+    """Lit une variable d'environnement obligatoire avec un message d'erreur clair."""
+    value = os.environ.get(name)
+    if not value:
+        raise RuntimeError(
+            f"Variable d'environnement manquante : {name}. "
+            f"Copiez backend/.env.example vers backend/.env et renseignez-la."
+        )
+    return value
+
 
 # Configure Resend
 resend.api_key = os.environ.get('RESEND_API_KEY', '')
 
 # MongoDB connection
-mongo_url = os.environ['MONGO_URL']
+mongo_url = require_env('MONGO_URL')
 client = AsyncIOMotorClient(mongo_url)
-db = client[os.environ['DB_NAME']]
+db = client[require_env('DB_NAME')]
 
 # JWT Configuration
-JWT_SECRET = os.environ['JWT_SECRET']
+JWT_SECRET = require_env('JWT_SECRET')
 JWT_ALGORITHM = "HS256"
 JWT_EXPIRATION_HOURS = 24 * 30  # 30 days
 
-# Stripe configuration
-STRIPE_API_KEY = os.environ['STRIPE_API_KEY']
+# Stripe configuration (optionnelle : sans cle, les paiements sont desactives)
+STRIPE_API_KEY = os.environ.get('STRIPE_API_KEY', '')
+
+
+def require_stripe():
+    if not STRIPE_AVAILABLE or not STRIPE_API_KEY:
+        raise HTTPException(503, "Les paiements ne sont pas disponibles pour le moment")
+
+
+# URL publique du backend (ex: https://mon-api.onrender.com), utilisee pour le webhook Stripe
+STRIPE_WEBHOOK_URL = os.environ.get('PUBLIC_BACKEND_URL', 'https://example.com').rstrip('/') + '/api/webhook/stripe'
 
 # Create the main app
 app = FastAPI(title="TimeSwap API")
@@ -179,7 +209,12 @@ async def register(user_data: UserRegister):
     hashed_pwd = hash_password(user_data.password)
     
     # Check if admin
-    ADMIN_EMAILS = ["quentinraffalli@hotmail.com", "depollutech@gmail.com"]
+    # Liste configurable via ADMIN_EMAILS (separes par des virgules) ; valeur par defaut conservee
+    ADMIN_EMAILS = [
+        e.strip() for e in os.environ.get(
+            'ADMIN_EMAILS', "quentinraffalli@hotmail.com,depollutech@gmail.com"
+        ).split(',') if e.strip()
+    ]
     is_admin = user_data.email.lower() in [e.lower() for e in ADMIN_EMAILS]
     
     user = {
@@ -929,41 +964,49 @@ async def finalize_exchange(exchange_id: str, exchange: dict):
     service = await db.services.find_one({"_id": exchange["serviceId"]})
     requester = await db.users.find_one({"_id": exchange["requesterId"]})
     
-    # Verifier le solde du demandeur
-    if requester["credits"]["available"] < exchange["duration"]:
-        raise HTTPException(400, f"Insufficient credits. Requester has {requester['credits']['available']}h but needs {exchange['duration']}h")
-    
-    # Calculer les XP
-    xp_awarded = int(exchange["duration"] * 10)  # 10 XP par heure
-    
-    # Transaction atomique : debiter le requester et crediter le provider
-    try:
-        # Debiter le demandeur
-        await db.users.update_one(
-            {"_id": exchange["requesterId"]},
-            {
-                "$inc": {
-                    "credits.available": -exchange["duration"],
-                    "credits.given": exchange["duration"],
-                    "gamification.xp": xp_awarded // 2,
-                    "gamification.stats.sagesse": 1
-                }
+    # Reserver la finalisation : evite un double transfert si deux confirmations arrivent en meme temps
+    claim = await db.exchanges.update_one(
+        {"_id": exchange_id, "status": "accepted"},
+        {"$set": {"status": "finalizing"}}
+    )
+    if claim.modified_count == 0:
+        raise HTTPException(409, "Cet echange est deja en cours de finalisation ou termine")
+
+    duration = exchange["duration"]
+    xp_awarded = int(duration * 10)  # 10 XP par heure
+
+    # Debiter le demandeur uniquement si son solde est suffisant (jamais de solde negatif)
+    debit = await db.users.update_one(
+        {"_id": exchange["requesterId"], "credits.available": {"$gte": duration}},
+        {
+            "$inc": {
+                "credits.available": -duration,
+                "credits.given": duration,
+                "gamification.xp": xp_awarded // 2,
+                "gamification.stats.sagesse": 1
             }
-        )
-        
+        }
+    )
+    if debit.matched_count == 0:
+        await db.exchanges.update_one({"_id": exchange_id}, {"$set": {"status": "accepted"}})
+        raise HTTPException(400, "Solde insuffisant : le demandeur n'a pas assez d'heures pour finaliser l'echange")
+
+    provider_credited = False
+    try:
         # Crediter le fournisseur
         await db.users.update_one(
             {"_id": exchange["providerId"]},
             {
                 "$inc": {
-                    "credits.available": exchange["duration"],
-                    "credits.received": exchange["duration"],
+                    "credits.available": duration,
+                    "credits.received": duration,
                     "gamification.xp": xp_awarded,
                     "gamification.stats.force": 1
                 }
             }
         )
-        
+        provider_credited = True
+
         # Marquer l'echange comme termine
         await db.exchanges.update_one(
             {"_id": exchange_id},
@@ -1026,8 +1069,27 @@ async def finalize_exchange(exchange_id: str, exchange: dict):
         }
         
     except Exception as e:
-        # Rollback en cas d'erreur
         logging.error(f"Error finalizing exchange {exchange_id}: {str(e)}")
+        if not provider_credited:
+            # Le fournisseur n'a rien recu : on rembourse le demandeur et on rouvre l'echange
+            await db.users.update_one(
+                {"_id": exchange["requesterId"]},
+                {
+                    "$inc": {
+                        "credits.available": duration,
+                        "credits.given": -duration,
+                        "gamification.xp": -(xp_awarded // 2),
+                        "gamification.stats.sagesse": -1
+                    }
+                }
+            )
+            await db.exchanges.update_one({"_id": exchange_id}, {"$set": {"status": "accepted"}})
+        else:
+            # Le transfert d'heures a bien eu lieu : on termine l'echange pour ne pas le laisser bloque
+            await db.exchanges.update_one(
+                {"_id": exchange_id},
+                {"$set": {"status": "completed", "completedAt": datetime.utcnow(), "xpAwarded": xp_awarded}}
+            )
         raise HTTPException(500, "Error processing exchange. Please contact support.")
 
 @api_router.post("/exchanges/{exchange_id}/cancel")
@@ -1173,6 +1235,32 @@ PACKAGES = {
     "vip": {"hours": 20, "price": 139.80, "pricePerHour": 6.99, "requiresVerification": True}
 }
 
+async def credit_paid_transaction(session_id: str) -> bool:
+    """
+    Marque la transaction comme payee ET credite les heures, une seule fois.
+    L'operation de reservation est atomique : si le webhook et la verification
+    de statut arrivent en meme temps, un seul des deux credite l'utilisateur.
+    """
+    claimed = await db.payment_transactions.find_one_and_update(
+        {"sessionId": session_id, "payment_status": {"$ne": "paid"}},
+        {"$set": {"payment_status": "paid", "status": "completed"}}
+    )
+    if not claimed:
+        return False
+    try:
+        await db.users.update_one(
+            {"_id": claimed["userId"]},
+            {"$inc": {"credits.available": claimed["hours"]}}
+        )
+    except Exception:
+        # Credit impossible : on remet la transaction en attente pour pouvoir reessayer
+        await db.payment_transactions.update_one(
+            {"sessionId": session_id},
+            {"$set": {"payment_status": claimed.get("payment_status", "pending"), "status": claimed.get("status", "pending")}}
+        )
+        raise
+    return True
+
 @api_router.get("/payments/packages")
 async def get_packages():
     return PACKAGES
@@ -1183,9 +1271,11 @@ async def create_checkout(request: CheckoutRequest, current_user: dict = Depends
         raise HTTPException(400, "Invalid package")
     
     package = PACKAGES[request.package_id]
+    require_stripe()
     
     # Initialize Stripe
-    webhook_url = f"{request.origin_url}/api/webhook/stripe"
+    # Comportement d'origine conserve si PUBLIC_BACKEND_URL n'est pas defini
+    webhook_url = STRIPE_WEBHOOK_URL if os.environ.get('PUBLIC_BACKEND_URL') else f"{request.origin_url}/api/webhook/stripe"
     stripe_checkout = StripeCheckout(api_key=STRIPE_API_KEY, webhook_url=webhook_url)
     
     # Create checkout session
@@ -1241,26 +1331,23 @@ async def get_payment_status(session_id: str, current_user: dict = Depends(get_c
             "hours": transaction["hours"]
         }
     
+    require_stripe()
+
     # Check with Stripe
-    webhook_url = "https://example.com/webhook"
-    stripe_checkout = StripeCheckout(api_key=STRIPE_API_KEY, webhook_url=webhook_url)
+    stripe_checkout = StripeCheckout(api_key=STRIPE_API_KEY, webhook_url=STRIPE_WEBHOOK_URL)
     
     checkout_status: CheckoutStatusResponse = await stripe_checkout.get_checkout_status(session_id)
     
-    # Update transaction
-    await db.payment_transactions.update_one(
-        {"sessionId": session_id},
-        {"$set": {
-            "status": checkout_status.status,
-            "payment_status": checkout_status.payment_status
-        }}
-    )
-    
-    # If paid, add credits to user
-    if checkout_status.payment_status == "paid" and transaction["payment_status"] != "paid":
-        await db.users.update_one(
-            {"_id": transaction["userId"]},
-            {"$inc": {"credits.available": transaction["hours"]}}
+    if checkout_status.payment_status == "paid":
+        # Credit unique et atomique (partage avec le webhook)
+        await credit_paid_transaction(session_id)
+    else:
+        await db.payment_transactions.update_one(
+            {"sessionId": session_id, "payment_status": {"$ne": "paid"}},
+            {"$set": {
+                "status": checkout_status.status,
+                "payment_status": checkout_status.payment_status
+            }}
         )
     
     return {
@@ -1275,26 +1362,13 @@ async def stripe_webhook(request: Request):
     webhook_body = await request.body()
     signature = request.headers.get("Stripe-Signature")
     
-    webhook_url = "https://example.com/webhook"
-    stripe_checkout = StripeCheckout(api_key=STRIPE_API_KEY, webhook_url=webhook_url)
+    require_stripe()
+    stripe_checkout = StripeCheckout(api_key=STRIPE_API_KEY, webhook_url=STRIPE_WEBHOOK_URL)
     
     webhook_response = await stripe_checkout.handle_webhook(webhook_body, signature)
     
-    # Update transaction
     if webhook_response.payment_status == "paid":
-        transaction = await db.payment_transactions.find_one({"sessionId": webhook_response.session_id})
-        if transaction and transaction["payment_status"] != "paid":
-            # Add credits
-            await db.users.update_one(
-                {"_id": transaction["userId"]},
-                {"$inc": {"credits.available": transaction["hours"]}}
-            )
-            
-            # Update transaction
-            await db.payment_transactions.update_one(
-                {"sessionId": webhook_response.session_id},
-                {"$set": {"payment_status": "paid", "status": "completed"}}
-            )
+        await credit_paid_transaction(webhook_response.session_id)
     
     return {"status": "ok"}
 

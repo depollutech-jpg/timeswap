@@ -117,3 +117,7 @@ android-sdk/ -e
 # Environment files
 *.env
 *.env.*
+
+# Modeles de configuration (sans secrets)
+!.env.example
+!**/.env.example
